@@ -207,7 +207,8 @@ info "Version $(docker image inspect "$image" --format '{{index .Config.Labels "
 install -d -m 0700 "$DIR"
 umask 077
 printf '%s\n' "$KEY" > "$DIR/tradesolo.key"   # root-only: updates use it (saved again in case it changed)
-printf 'CHARTS_IMAGE=%s\n' "$image" > "$DIR/.env"
+# root-only, read by compose: the image, and the key the app checks for updates with
+printf 'CHARTS_IMAGE=%s\nTRADESOLO_KEY=%s\nTRADESOLO_API=%s\n' "$image" "$KEY" "$TRADESOLO_API" > "$DIR/.env"
 cat > "$DIR/compose.yml" <<'YAML'
 # Tradesolo Charts (written by the installer: re-run it rather than editing this)
 name: tradesolo-charts
@@ -216,7 +217,9 @@ services:
     image: ${CHARTS_IMAGE}
     container_name: tradesolo-charts
     restart: unless-stopped
-    volumes: [charts-data:/data]
+    environment: [TRADESOLO_KEY, TRADESOLO_API]
+    # the app asks for updates here (the host's updater does them: the app has no access to Docker)
+    volumes: [charts-data:/data, ./control:/control]
     networks: [internal]
   caddy:
     image: CADDY_IMAGE
@@ -237,6 +240,99 @@ sed -i "s|CADDY_IMAGE|$CADDY_IMAGE|" "$DIR/compose.yml"
 umask 022
 chmod 644 "$DIR/Caddyfile" "$DIR/compose.yml"
 cd "$DIR"
+
+# ---- one-click updates: the app asks (a file in control/), the host does it ------------------------------
+# The app's container has no access to Docker. It writes control/update-request; systemd sees it and runs
+# update.sh as root, which pulls the newest release with a fresh token, recreates the app (back to the old
+# image if the new one doesn't come up healthy) and reports progress in control/status.json.
+install -d -m 0755 -o 10001 -g 10001 "$DIR/control"   # the app's user in the image
+rm -f "$DIR/control/update-request"
+[ -f "$DIR/control/status.json" ] || printf '{"state": "idle"}\n' > "$DIR/control/status.json"
+chmod 644 "$DIR/control/status.json"
+cat > "$DIR/update.sh" <<'UPDATER'
+#!/usr/bin/env bash
+# Tradesolo Charts updater (written by the installer: re-run it rather than editing this). systemd runs it
+# when the app asks (control/update-request); it can also be run by hand. The request's contents are never
+# read: all the app can ask for is "update to the newest release".
+set -uo pipefail
+DIR=/opt/tradesolo-charts
+C=$DIR/control
+API=$(sed -n 's/^TRADESOLO_API=//p' "$DIR/.env"); API=${API:-https://v2-api.tradesolo.io}
+
+# progress for the app; written to a fresh file and renamed into place (control/ belongs to the app's user,
+# so never write through a name it could have planted)
+status() {
+  local tmp; tmp=$(mktemp "$C/.status.XXXXXX") || return
+  python3 -c 'import json,sys,time; print(json.dumps({"state": sys.argv[1], "message": sys.argv[2], "at": time.time()}))' "$1" "${2:-}" > "$tmp"
+  chmod 644 "$tmp"; mv -f "$tmp" "$C/status.json"
+}
+fail() { status failed "$1"; echo "update failed: $1" >&2; exit 1; }
+healthy() {
+  for _ in $(seq 1 90); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' tradesolo-charts 2>/dev/null)" = "healthy" ] && return 0; sleep 2
+  done
+  return 1
+}
+
+status pulling "Downloading the newest version"
+rm -f "$C/update-request"   # after the status, so the app never sees an earlier run's result in between
+cd "$DIR" || fail "The install folder is missing"
+resp=$(mktemp); trap 'rm -f "$resp"' EXIT
+code=$(curl -s -o "$resp" -w '%{http_code}' --max-time 30 -X POST \
+  -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$DIR/tradesolo.key")") "$API/api/charts/registry-token" || true)
+case "$code" in
+  200) ;;
+  401|403) fail "tradesolo didn't accept this server's key. Get a new one at tradesolo.io and re-run the installer." ;;
+  *) fail "Couldn't reach tradesolo (HTTP ${code:-none}). Try again in a minute." ;;
+esac
+field() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$resp" "$1"; }
+registry=$(field registry); image=$(sed -n 's/^CHARTS_IMAGE=//p' "$DIR/.env")
+field password | docker login --username "$(field username)" --password-stdin "$registry" >/dev/null 2>&1 || fail "Couldn't sign in to the image registry"
+docker pull -q "$image" >/dev/null 2>&1; pulled=$?
+docker logout "$registry" >/dev/null 2>&1 || true
+[ "$pulled" -eq 0 ] || fail "Couldn't download the new version. Try again in a minute."
+
+old=$(docker inspect -f '{{.Image}}' tradesolo-charts 2>/dev/null || true)
+new=$(docker image inspect -f '{{.Id}}' "$image")
+if [ "$old" = "$new" ]; then status done "Already up to date"; exit 0; fi
+
+status restarting "Restarting on the new version"
+docker compose up -d charts >/dev/null 2>&1 || fail "Couldn't start the new version"
+if ! healthy; then
+  # back to the version that worked
+  if [ -n "$old" ] && docker tag "$old" "$image" && docker compose up -d charts >/dev/null 2>&1 && healthy; then
+    fail "The new version didn't start, so it's back on the previous one. Logs: docker logs tradesolo-charts"
+  fi
+  fail "The new version didn't start, and going back didn't work either: re-run the installer. Logs: docker logs tradesolo-charts"
+fi
+docker image prune -f >/dev/null 2>&1 || true
+status done "Updated to $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null)"
+UPDATER
+chmod 700 "$DIR/update.sh"
+cat > /etc/systemd/system/tradesolo-charts-update.path <<UNIT
+[Unit]
+Description=Tradesolo Charts: watch for update requests from the app
+
+[Path]
+PathExists=$DIR/control/update-request
+Unit=tradesolo-charts-update.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat > /etc/systemd/system/tradesolo-charts-update.service <<UNIT
+[Unit]
+Description=Tradesolo Charts: update to the newest release
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$DIR/update.sh
+TimeoutStartSec=900
+UNIT
+systemctl daemon-reload
+systemctl enable --now tradesolo-charts-update.path >/dev/null 2>&1 || warn "Couldn't turn on one-click updates (re-running the installer still updates)"
 
 # ---- start: the app first, private, until it has a password -----------------------------------------
 step "Starting"

@@ -17,6 +17,11 @@ The installer checks the server, installs Docker, downloads the app with your ke
 (nothing is reachable before that) and serves it over HTTPS on your domain. Run it again any time to
 repair or update; your data is kept.
 
+After that, updates are one click: the update button in the app's header shows when there's a new version.
+The app asks, and a small updater on the server (`/opt/tradesolo-charts/update.sh`, run by the systemd unit
+`tradesolo-charts-update.path`) pulls it and restarts the app, going back to the previous version if the new one
+doesn't start. The app itself has no access to Docker.
+
 Everything it writes lives in `/opt/tradesolo-charts`. Useful commands:
 
 ```bash
