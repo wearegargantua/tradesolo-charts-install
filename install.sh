@@ -10,7 +10,8 @@
 #
 # Supported servers: Ubuntu 22.04, 24.04 or 26.04 (LTS), x86-64, at least 2 CPUs, 4 GB RAM and 40 GB disk.
 # Answers can come from the environment instead of the prompts (for automated installs):
-#   TRADESOLO_KEY, CHARTS_DOMAIN, CHARTS_PASSWORD, CHARTS_EMAIL (optional, for certificate notices).
+#   TRADESOLO_KEY, CHARTS_DOMAIN, CHARTS_PASSWORD, CHARTS_EMAIL (optional, for certificate notices),
+#   CHARTS_SKIP_DNS_WAIT=1 (carry on without waiting for the domain's DNS record to show up).
 set -euo pipefail
 
 # the API on its own domain (the website's domain can move; this one doesn't)
@@ -31,6 +32,18 @@ ask() { local var=$1 prompt=$2 secret=${3:-}; local v
   if [ -n "$secret" ]; then read -r -s -p "    $prompt" v < /dev/tty; echo > /dev/tty; else read -r -p "    $prompt" v < /dev/tty; fi
   printf -v "$var" '%s' "$v"; }
 
+# Cancelling is safe at any point: every question comes before anything changes, the app is never reachable
+# from outside until it has a password, and running the installer again picks up where it stopped.
+restore_tty() { stty echo < /dev/tty 2>/dev/null || true; }   # a cancelled hidden prompt leaves echo off
+cancelled() {
+  restore_tty
+  printf '\n\n%s    Cancelled.%s Nothing is reachable from outside until the install finishes with a password set.\n' "$yellow" "$reset" >&2
+  printf '    Run the same command again to carry on where it left off.\n' >&2
+  exit 130
+}
+trap cancelled INT TERM
+trap restore_tty EXIT
+
 printf '%s\n' "${bold}Tradesolo Charts${reset} ${dim}· installer${reset}"
 
 # ---- the server ----------------------------------------------------------------------------------------
@@ -44,40 +57,122 @@ cpus=$(nproc); mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo); disk=
 [ "$cpus" -ge "$MIN_CPUS" ] || die "At least $MIN_CPUS CPUs are required (this server has $cpus)"
 [ "$mem" -ge "$MIN_MEM_MB" ] || die "At least 4 GB of RAM is required (this server has ${mem} MB)"
 [ "$disk" -ge "$MIN_DISK_GB" ] || die "At least ${MIN_DISK_GB} GB of free disk is required (this server has ${disk} GB)"
-info "$PRETTY_NAME · $cpus CPUs · $((mem / 1024)) GB RAM · ${disk} GB free"
+ip=$(curl -fsS --max-time 5 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]' || true)
+info "$PRETTY_NAME · $cpus CPUs · $(awk -v m="$mem" 'BEGIN {printf "%.1f", m/1024}') GB RAM · ${disk} GB free · IP ${ip:-unknown}"
 
 existing=""
-[ -f "$DIR/compose.yml" ] && existing=1 && info "An existing install was found in $DIR: it'll be updated, its data kept"
+[ -f "$DIR/compose.yml" ] && existing=1 && info "Found an earlier install in $DIR: it'll be finished or updated, its data kept"
 
-# ---- answers -------------------------------------------------------------------------------------------
+# ---- answers: all of them before anything changes -----------------------------------------------------
 step "Your details"
-KEY="${TRADESOLO_KEY:-}"
-[ -z "$KEY" ] && [ -f "$DIR/tradesolo.key" ] && KEY=$(cat "$DIR/tradesolo.key")
-while [ -z "$KEY" ]; do ask KEY "tradesolo key (from tradesolo.io → Tradesolo Charts): " secret; done
 
-DOMAIN="${CHARTS_DOMAIN:-}"
-[ -z "$DOMAIN" ] && [ -f "$DIR/Caddyfile" ] && DOMAIN=$(awk 'NF && $1 !~ /^[{#}]/ && $2 == "{" {print $1; exit}' "$DIR/Caddyfile")
-while [ -z "$DOMAIN" ]; do
-  info "The address you'll open it at, e.g. charts.yourname.com. Point its DNS A record at this server first."
-  ask DOMAIN "Domain: "
+# the tradesolo key, checked right away (it's swapped for the registry login later)
+resp_file=$(mktemp); trap 'rm -f "$resp_file"; restore_tty' EXIT
+KEY="${TRADESOLO_KEY:-}"; key_from=env
+[ -z "$KEY" ] && [ -f "$DIR/tradesolo.key" ] && KEY=$(cat "$DIR/tradesolo.key") && key_from=saved
+while :; do
+  if [ -z "$KEY" ]; then key_from=typed; ask KEY "tradesolo key (from tradesolo.io → Tradesolo Charts): " secret; continue; fi
+  code=$(curl -s -o "$resp_file" -w '%{http_code}' --max-time 30 -X POST -H "Authorization: Bearer $KEY" \
+    "$TRADESOLO_API/api/charts/registry-token" || true)
+  case "$code" in
+    200)
+      info "Key accepted"
+      install -d -m 0700 "$DIR" && (umask 077; printf '%s\n' "$KEY" > "$DIR/tradesolo.key")   # kept: a re-run won't ask again
+      break ;;
+    401|403)
+      [ "$key_from" = env ] && die "tradesolo didn't accept TRADESOLO_KEY. Check it at tradesolo.io → Tradesolo Charts."
+      [ "$key_from" = saved ] && warn "The key saved from last time no longer works: paste a new one" || warn "tradesolo didn't accept that key: check it and paste it again"
+      KEY="" ;;
+    *) die "Couldn't reach tradesolo to check the key (HTTP ${code:-none}). Check this server's internet connection and run the installer again." ;;
+  esac
 done
-DOMAIN=${DOMAIN#https://}; DOMAIN=${DOMAIN#http://}; DOMAIN=${DOMAIN%%/*}
+
+# the domain, with the DNS record it needs
+DOMAIN="${CHARTS_DOMAIN:-}"; domain_from=env
+[ -z "$DOMAIN" ] && [ -f "$DIR/domain" ] && DOMAIN=$(cat "$DIR/domain") && domain_from=saved
+[ -z "$DOMAIN" ] && [ -f "$DIR/Caddyfile" ] && DOMAIN=$(awk 'NF && $1 !~ /^[{#}]/ && $2 == "{" {print $1; exit}' "$DIR/Caddyfile") && domain_from=saved
+[ "$domain_from" = saved ] && info "Domain: $DOMAIN (from last time)"
+if [ -z "$DOMAIN" ]; then
+  domain_from=typed
+  info "Pick the address you'll open it at, e.g. ${bold}charts.yourname.com${reset}."
+  target=${ip:-"the public IPv4 address of this server"}
+  info "At your domain's DNS provider, add an ${bold}A record${reset} for it pointing to ${bold}${target}${reset}."
+fi
+while :; do
+  while [ -z "$DOMAIN" ]; do ask DOMAIN "Domain: "; done
+  DOMAIN=${DOMAIN#https://}; DOMAIN=${DOMAIN#http://}; DOMAIN=${DOMAIN%%/*}; DOMAIN=$(printf '%s' "$DOMAIN" | tr 'A-Z' 'a-z' | tr -d '[:space:]')
+  domain_re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+  [[ "$DOMAIN" =~ $domain_re ]] && break
+  [ "$domain_from" = env ] && die "CHARTS_DOMAIN isn't a domain: '$DOMAIN'"
+  warn "'$DOMAIN' doesn't look like a domain (e.g. charts.yourname.com)"; DOMAIN=""
+done
+# where the domain points, as the rest of the internet sees it: a public resolver (Cloudflare, over HTTPS),
+# since this server's own resolver can cache "no such record" for a while, and the certificate authority
+# looks it up publicly too. Falls back to the local resolver.
+resolve() {
+  local doh
+  doh=$(curl -fsS --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$DOMAIN&type=A" 2>/dev/null \
+    | python3 -c "import json,sys; print(' '.join(a['data'] for a in json.load(sys.stdin).get('Answer', []) if a.get('type') == 1))" 2>/dev/null || true)
+  [ -n "$doh" ] && { printf '%s' "$doh"; return; }
+  getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd' ' - || true
+}
+points_here() { [ -n "$ip" ] && [[ " $1 " == *" $ip "* ]]; }
+resolved=$(resolve)
+if [ -z "$ip" ]; then
+  warn "Couldn't find this server's public IP, so the DNS record isn't checked: make sure $DOMAIN points here"
+elif points_here "$resolved"; then
+  info "$DOMAIN points to this server ($ip)"
+elif [ -n "${CHARTS_SKIP_DNS_WAIT:-}" ]; then
+  warn "$DOMAIN points to ${resolved:-nothing}, not this server ($ip): HTTPS starts working once it does"
+else
+  printf '\n'
+  info "${bold}Waiting for $DOMAIN to point to $ip${reset}"
+  info "Make sure the A record is saved at your DNS provider: $DOMAIN → $ip"
+  info "New records usually show up within a few minutes, but it can take an hour or more. Nothing's wrong if it's slow."
+  info "Leave this running: it carries on by itself the moment the record is in."
+  info "${dim}(Ctrl-C is safe: your answers are saved, and running the installer again picks up here.)${reset}"
+  waited=0
+  until points_here "$resolved"; do
+    printf '\r    %s… still waiting (%dm %02ds) · %s currently points to %s%s\e[K' "$dim" $((waited / 60)) $((waited % 60)) "$DOMAIN" "${resolved:-nothing}" "$reset"
+    sleep 10; waited=$((waited + 10))
+    resolved=$(resolve)
+  done
+  printf '\r\e[K'
+  info "${green}✓${reset} $DOMAIN now points to this server ($ip) after $((waited / 60))m $((waited % 60))s"
+fi
+printf '%s\n' "$DOMAIN" > "$DIR/domain"   # kept: a re-run won't ask again
 EMAIL="${CHARTS_EMAIL:-}"
 
-ip=$(curl -fsS --max-time 5 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]' || true)
-resolved=$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1; exit}' || true)
-if [ -n "$ip" ] && [ "$resolved" != "$ip" ]; then
-  warn "$DOMAIN points to '${resolved:-nothing}', but this server is $ip."
-  warn "HTTPS certificates are issued only once it points here. You can carry on and fix the DNS after."
+# the password: asked now unless this server's app already has one
+running_password() {
+  docker exec tradesolo-charts /app/backend/.venv/bin/python -c \
+    "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/session'))['required'])" 2>/dev/null || true
+}
+PW="${CHARTS_PASSWORD:-}"
+ask_password() {
+  info "Your password signs you in on every device. At least 8 characters."
+  while [ -z "$PW" ]; do
+    ask a "Password: " secret; ask b "Again: " secret
+    if [ "${#a}" -lt 8 ]; then warn "At least 8 characters"; elif [ "$a" != "$b" ]; then warn "Those don't match"; else PW=$a; fi
+  done
+  unset a b
+}
+if [ -z "$PW" ]; then
+  if command -v docker >/dev/null 2>&1 && [ "$(running_password)" = "True" ]; then
+    info "Password: already set (forgot it? docker exec -it tradesolo-charts /app/admin reset-password)"
+  else
+    ask_password
+  fi
 fi
 
 # ---- Docker --------------------------------------------------------------------------------------------
 step "Docker"
-if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   info "Already installed: $(docker --version)"
 else
   info "Installing from Docker's own package repository"
   export DEBIAN_FRONTEND=noninteractive
+  dpkg --configure -a >/dev/null 2>&1 || true   # finish anything a cancelled earlier run left half-installed
   apt-get update -qq
   apt-get install -y -qq ca-certificates curl >/dev/null
   install -m 0755 -d /etc/apt/keyrings
@@ -96,19 +191,18 @@ fi
 
 # ---- the image -----------------------------------------------------------------------------------------
 step "Getting Tradesolo Charts"
-resp=$(curl -fsS --max-time 30 -X POST -H "Authorization: Bearer $KEY" "$TRADESOLO_API/api/charts/registry-token" 2>/dev/null) \
-  || die "tradesolo didn't accept that key (or couldn't be reached). Check it at tradesolo.io → Tradesolo Charts."
-field() { printf '%s' "$resp" | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+field() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$resp_file" "$1"; }
 registry=$(field registry); image=$(field image); user=$(field username)
 field password | docker login --username "$user" --password-stdin "$registry" >/dev/null 2>&1 || die "Couldn't sign in to the image registry"
-docker pull -q "$image" >/dev/null || die "Couldn't download the image"
+docker pull -q "$image" >/dev/null || die "Couldn't download the image (check the connection and run the installer again)"
 docker logout "$registry" >/dev/null 2>&1 || true   # the pull token is short-lived; don't keep it around
-info "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || echo latest)"
+rm -f "$resp_file"
+info "Version $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || echo latest)"
 
 # ---- files ---------------------------------------------------------------------------------------------
 install -d -m 0700 "$DIR"
 umask 077
-printf '%s\n' "$KEY" > "$DIR/tradesolo.key"   # root-only: updates use it
+printf '%s\n' "$KEY" > "$DIR/tradesolo.key"   # root-only: updates use it (saved again in case it changed)
 printf 'CHARTS_IMAGE=%s\n' "$image" > "$DIR/.env"
 cat > "$DIR/compose.yml" <<'YAML'
 # Tradesolo Charts (written by the installer: re-run it rather than editing this)
@@ -149,22 +243,13 @@ done
 [ "$(docker inspect -f '{{.State.Health.Status}}' tradesolo-charts 2>/dev/null)" = "healthy" ] || {
   docker logs --tail 30 tradesolo-charts >&2; die "The app didn't start"; }
 
-has_password=$(docker exec tradesolo-charts /app/backend/.venv/bin/python -c \
-  "import json,urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/session'))['required'])")
-if [ "$has_password" != "True" ]; then
-  step "Your password"
-  info "It signs you in on every device. At least 8 characters."
-  PW="${CHARTS_PASSWORD:-}"
-  while [ -z "$PW" ]; do
-    ask a "Password: " secret; ask b "Again: " secret
-    if [ "${#a}" -lt 8 ]; then warn "At least 8 characters"; elif [ "$a" != "$b" ]; then warn "Those don't match"; else PW=$a; fi
-  done
+if [ "$(running_password)" != "True" ]; then
+  step "Setting your password"
+  [ -z "$PW" ] && ask_password   # thought it was set, but it isn't (e.g. a reset in between)
   printf '%s\n' "$PW" | docker exec -i tradesolo-charts /app/admin set-password >/dev/null || die "Couldn't set the password"
-  unset PW a b
   info "Set"
-else
-  info "Password already set (forgot it? docker exec -it tradesolo-charts /app/admin reset-password)"
 fi
+unset PW
 
 # only now is it reachable, behind HTTPS
 docker compose up -d caddy >/dev/null
