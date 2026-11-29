@@ -13,7 +13,8 @@
 #   TRADESOLO_KEY, CHARTS_DOMAIN, CHARTS_PASSWORD, CHARTS_EMAIL (optional, for certificate notices).
 set -euo pipefail
 
-TRADESOLO_API="${TRADESOLO_API:-https://tradesolo.io}"
+# the API on its own domain (the website's domain can move; this one doesn't)
+TRADESOLO_API="${TRADESOLO_API:-https://v2-api.tradesolo.io}"
 DIR=/opt/tradesolo-charts
 CADDY_IMAGE=caddy:2.8.4
 MIN_CPUS=2
