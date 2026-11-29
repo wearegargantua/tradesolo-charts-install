@@ -208,7 +208,8 @@ install -d -m 0700 "$DIR"
 umask 077
 printf '%s\n' "$KEY" > "$DIR/tradesolo.key"   # root-only: updates use it (saved again in case it changed)
 # root-only, read by compose: the image, and the key the app checks for updates with
-printf 'CHARTS_IMAGE=%s\nTRADESOLO_KEY=%s\nTRADESOLO_API=%s\n' "$image" "$KEY" "$TRADESOLO_API" > "$DIR/.env"
+keep=$(grep -E '^(IBKR_GATEWAY_IMAGE|IBKR_FEED_IMAGE|COMPOSE_PROFILES)=' "$DIR/.env" 2>/dev/null || true)   # the plugin, if installed
+{ printf 'CHARTS_IMAGE=%s\nTRADESOLO_KEY=%s\nTRADESOLO_API=%s\n' "$image" "$KEY" "$TRADESOLO_API"; [ -n "$keep" ] && printf '%s\n' "$keep"; } > "$DIR/.env"
 cat > "$DIR/compose.yml" <<'YAML'
 # Tradesolo Charts (written by the installer: re-run it rather than editing this)
 name: tradesolo-charts
@@ -219,8 +220,32 @@ services:
     restart: unless-stopped
     environment: [TRADESOLO_KEY, TRADESOLO_API]
     # the app asks for updates here (the host's updater does them: the app has no access to Docker)
-    volumes: [charts-data:/data, ./control:/control]
+    volumes: [charts-data:/data, ./control:/control, ./plugins:/plugins]
     networks: [internal]
+  # The IBKR plugin (Settings → Data installs it: the host updater turns the "ibkr" profile on). Its login
+  # and switches come from plugins/ibkr/ibkr.json, which the app writes and only these can read.
+  ibkr-gateway:
+    image: ${IBKR_GATEWAY_IMAGE:-tradesolo/ibkr-gateway:none}
+    container_name: tradesolo-charts-ibkr-gateway
+    profiles: [ibkr]
+    restart: unless-stopped
+    group_add: ["10001"]
+    environment: {TZ: America/New_York}
+    volumes: [ibkr-gateway-settings:/home/ibgw/Jts, ./plugins/ibkr:/config:ro]
+    networks: [internal]
+    stop_grace_period: 30s
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
+  ibkr-feed:
+    image: ${IBKR_FEED_IMAGE:-tradesolo/ibkr-feed:none}
+    container_name: tradesolo-charts-ibkr-feed
+    profiles: [ibkr]
+    restart: unless-stopped
+    group_add: ["10001"]
+    depends_on: [ibkr-gateway]
+    environment: {FEED_IB_HOST: ibkr-gateway, FEED_IB_PORT: "4003", FEED_IBC_COMMAND_HOST: ibkr-gateway, FEED_IBC_COMMAND_PORT: "7463"}
+    volumes: [ibkr-feed-data:/data, ./plugins/ibkr:/config:ro]
+    networks: [internal]
+    logging: {driver: json-file, options: {max-size: "20m", max-file: "5"}}
   caddy:
     image: CADDY_IMAGE
     container_name: tradesolo-charts-caddy
@@ -229,7 +254,7 @@ services:
     volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddy-data:/data, caddy-config:/config]
     networks: [internal]
     depends_on: [charts]
-volumes: {charts-data: {}, caddy-data: {}, caddy-config: {}}
+volumes: {charts-data: {}, caddy-data: {}, caddy-config: {}, ibkr-gateway-settings: {}, ibkr-feed-data: {}}
 networks: {internal: {}}
 YAML
 sed -i "s|CADDY_IMAGE|$CADDY_IMAGE|" "$DIR/compose.yml"
@@ -246,14 +271,21 @@ cd "$DIR"
 # update.sh as root, which pulls the newest release with a fresh token, recreates the app (back to the old
 # image if the new one doesn't come up healthy) and reports progress in control/status.json.
 install -d -m 0755 -o 10001 -g 10001 "$DIR/control"   # the app's user in the image
-rm -f "$DIR/control/update-request"
+rm -f "$DIR/control/update-request" "$DIR/control/request"
+# plugins/ibkr: the app writes the plugin's config here; setgid, so its files keep group 10001, which the
+# plugin's containers join (group_add) to read them; no one else can
+install -d -m 0755 "$DIR/plugins"
+install -d -m 2750 -o 10001 -g 10001 "$DIR/plugins/ibkr"
 [ -f "$DIR/control/status.json" ] || printf '{"state": "idle"}\n' > "$DIR/control/status.json"
-chmod 644 "$DIR/control/status.json"
+ibkr_on=false; grep -q '^COMPOSE_PROFILES=.*ibkr' "$DIR/.env" && ibkr_on=true
+printf '{"ibkr": {"installed": %s}}\n' "$ibkr_on" > "$DIR/control/plugins.json"
+chmod 644 "$DIR/control/status.json" "$DIR/control/plugins.json"
 cat > "$DIR/update.sh" <<'UPDATER'
 #!/usr/bin/env bash
 # Tradesolo Charts updater (written by the installer: re-run it rather than editing this). systemd runs it
-# when the app asks (control/update-request); it can also be run by hand. The request's contents are never
-# read: all the app can ask for is "update to the newest release".
+# when the app asks; it can also be run by hand (update.sh [update|install-ibkr|uninstall-ibkr]). The app
+# asks with control/update-request (contents never read) or control/request, whose first word must be one
+# of those three: all the app can ask for is updating, or installing / removing the IBKR plugin.
 set -uo pipefail
 DIR=/opt/tradesolo-charts
 C=$DIR/control
@@ -274,9 +306,39 @@ healthy() {
   return 1
 }
 
-status pulling "Downloading the newest version"
-rm -f "$C/update-request"   # after the status, so the app never sees an earlier run's result in between
+# what's asked: an argument, else the app's request (one allowed word), else an update
+action=${1:-}
+if [ -z "$action" ]; then
+  if [ -f "$C/request" ]; then action=$(head -c 32 "$C/request" | tr -dc 'a-z-'); else action=update; fi
+fi
+case "$action" in update|install-ibkr|uninstall-ibkr) ;; *) rm -f "$C/request"; status failed "Unknown request"; exit 1 ;; esac
 cd "$DIR" || fail "The install folder is missing"
+envset() {   # NAME VALUE (empty VALUE removes it) in .env
+  local tmp; tmp=$(mktemp "$DIR/.env.XXXXXX"); grep -v "^$1=" "$DIR/.env" > "$tmp" || true
+  [ -n "${2:-}" ] && printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  chmod 600 "$tmp"; mv -f "$tmp" "$DIR/.env"
+}
+plugins() {  # what's installed, for the app
+  local tmp; tmp=$(mktemp "$C/.plugins.XXXXXX") || return
+  local on=false; grep -q '^COMPOSE_PROFILES=.*ibkr' "$DIR/.env" && on=true
+  printf '{"ibkr": {"installed": %s}}\n' "$on" > "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$C/plugins.json"
+}
+
+if [ "$action" = uninstall-ibkr ]; then
+  status working "Removing the IBKR plugin"
+  rm -f "$C/request" "$C/update-request"
+  docker compose --profile ibkr rm -sf ibkr-gateway ibkr-feed >/dev/null 2>&1 || true
+  docker volume rm -f tradesolo-charts_ibkr-gateway-settings tradesolo-charts_ibkr-feed-data >/dev/null 2>&1 || true
+  rm -f "$DIR/plugins/ibkr/ibkr.json"   # its login goes with it
+  for v in IBKR_GATEWAY_IMAGE IBKR_FEED_IMAGE; do
+    img=$(sed -n "s/^$v=//p" "$DIR/.env"); [ -n "$img" ] && docker rmi "$img" >/dev/null 2>&1 || true; envset "$v" ""
+  done
+  envset COMPOSE_PROFILES ""
+  plugins; status done "The IBKR plugin is removed"; exit 0
+fi
+
+status pulling "$([ "$action" = install-ibkr ] && echo "Downloading the IBKR plugin" || echo "Downloading the newest version")"
+rm -f "$C/update-request" "$C/request"   # after the status, so the app never sees an earlier run's result in between
 resp=$(mktemp); trap 'rm -f "$resp"' EXIT
 code=$(curl -s -o "$resp" -w '%{http_code}' --max-time 30 -X POST \
   -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$DIR/tradesolo.key")") "$API/api/charts/registry-token" || true)
@@ -288,9 +350,27 @@ esac
 field() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])" "$resp" "$1"; }
 registry=$(field registry); image=$(sed -n 's/^CHARTS_IMAGE=//p' "$DIR/.env")
 field password | docker login --username "$(field username)" --password-stdin "$registry" >/dev/null 2>&1 || fail "Couldn't sign in to the image registry"
+
+if [ "$action" = install-ibkr ]; then
+  gw="$registry/tradesolo/ibkr-gateway:latest"; feed="$registry/tradesolo/ibkr-feed:latest"
+  docker pull -q "$gw" >/dev/null 2>&1 && docker pull -q "$feed" >/dev/null 2>&1; pulled=$?
+  docker logout "$registry" >/dev/null 2>&1 || true
+  [ "$pulled" -eq 0 ] || fail "Couldn't download the IBKR plugin. Try again in a minute."
+  install -d -m 2750 -o 10001 -g 10001 "$DIR/plugins/ibkr"
+  envset IBKR_GATEWAY_IMAGE "$gw"; envset IBKR_FEED_IMAGE "$feed"; envset COMPOSE_PROFILES ibkr
+  status restarting "Starting the IBKR plugin"
+  docker compose up -d ibkr-gateway ibkr-feed >/dev/null 2>&1 || fail "Couldn't start the IBKR plugin. Logs: docker logs tradesolo-charts-ibkr-feed"
+  plugins; status done "The IBKR plugin is installed"; exit 0
+fi
+
 docker pull -q "$image" >/dev/null 2>&1; pulled=$?
+# the plugin's images too, when it's installed (the same registry token reads them)
+plugin_images=$(sed -n 's/^IBKR_\(GATEWAY\|FEED\)_IMAGE=//p' "$DIR/.env")
+for img in $plugin_images; do docker pull -q "$img" >/dev/null 2>&1 || pulled=1; done
 docker logout "$registry" >/dev/null 2>&1 || true
 [ "$pulled" -eq 0 ] || fail "Couldn't download the new version. Try again in a minute."
+# the plugin restarts only if its images changed (compose leaves unchanged containers alone)
+[ -n "$plugin_images" ] && { docker compose up -d ibkr-gateway ibkr-feed >/dev/null 2>&1 || true; }
 
 old=$(docker inspect -f '{{.Image}}' tradesolo-charts 2>/dev/null || true)
 new=$(docker image inspect -f '{{.Id}}' "$image")
@@ -306,6 +386,7 @@ if ! healthy; then
   fail "The new version didn't start, and going back didn't work either: re-run the installer. Logs: docker logs tradesolo-charts"
 fi
 docker image prune -f >/dev/null 2>&1 || true
+plugins
 status done "Updated to $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null)"
 UPDATER
 chmod 700 "$DIR/update.sh"
@@ -315,6 +396,7 @@ Description=Tradesolo Charts: watch for update requests from the app
 
 [Path]
 PathExists=$DIR/control/update-request
+PathExists=$DIR/control/request
 Unit=tradesolo-charts-update.service
 
 [Install]
@@ -322,7 +404,7 @@ WantedBy=multi-user.target
 UNIT
 cat > /etc/systemd/system/tradesolo-charts-update.service <<UNIT
 [Unit]
-Description=Tradesolo Charts: update to the newest release
+Description=Tradesolo Charts: update, or install / remove the IBKR plugin
 After=docker.service
 Requires=docker.service
 
@@ -353,6 +435,10 @@ unset PW
 
 # only now is it reachable, behind HTTPS
 docker compose up -d caddy >/dev/null
+# the IBKR plugin, if it's installed (Settings → Data)
+if grep -q '^COMPOSE_PROFILES=.*ibkr' "$DIR/.env"; then
+  docker compose up -d ibkr-gateway ibkr-feed >/dev/null 2>&1 && info "IBKR plugin running" || warn "The IBKR plugin didn't start: docker logs tradesolo-charts-ibkr-feed"
+fi
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp >/dev/null; ufw allow 443 >/dev/null; info "Opened ports 80 and 443 in the firewall"
 fi
