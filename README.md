@@ -9,7 +9,7 @@ curl -fsSL https://raw.githubusercontent.com/wearegargantua/tradesolo-charts-ins
 
 You'll need:
 
-- **A server:** Ubuntu 22.04 or 24.04, x86-64, at least 2 CPUs, 4 GB RAM and 40 GB disk (e.g. a Hetzner CX32).
+- **A server:** Ubuntu 22.04, 24.04 or 26.04, x86-64, at least 2 CPUs, 4 GB RAM and 40 GB disk (e.g. a Hetzner CX32).
 - **A domain** pointed at it (an A record such as `charts.yourname.com`), for HTTPS.
 - **Your tradesolo key**, from tradesolo.io → Tradesolo Charts.
 

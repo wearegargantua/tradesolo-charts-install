@@ -8,7 +8,7 @@
 # your domain (Caddy, with free automatic certificates). Run it again any time to repair or update an
 # install; your data is kept.
 #
-# Supported servers: Ubuntu 22.04 or 24.04, x86-64, at least 2 CPUs, 4 GB RAM and 40 GB disk.
+# Supported servers: Ubuntu 22.04, 24.04 or 26.04 (LTS), x86-64, at least 2 CPUs, 4 GB RAM and 40 GB disk.
 # Answers can come from the environment instead of the prompts (for automated installs):
 #   TRADESOLO_KEY, CHARTS_DOMAIN, CHARTS_PASSWORD, CHARTS_EMAIL (optional, for certificate notices).
 set -euo pipefail
@@ -36,8 +36,8 @@ printf '%s\n' "${bold}Tradesolo Charts${reset} ${dim}· installer${reset}"
 step "Checking this server"
 [ "$(id -u)" -eq 0 ] || die "Run it as root: curl -fsSL … | sudo bash"
 . /etc/os-release 2>/dev/null || die "Can't tell which OS this is (no /etc/os-release)"
-[ "${ID:-}" = "ubuntu" ] && [[ "${VERSION_ID:-}" =~ ^(22\.04|24\.04)$ ]] \
-  || die "Ubuntu 22.04 or 24.04 is required (this is ${PRETTY_NAME:-unknown})"
+[ "${ID:-}" = "ubuntu" ] && [[ "${VERSION_ID:-}" =~ ^(22\.04|24\.04|26\.04)$ ]] \
+  || die "Ubuntu 22.04, 24.04 or 26.04 is required (this is ${PRETTY_NAME:-unknown})"
 [ "$(uname -m)" = "x86_64" ] || die "An x86-64 server is required (this one is $(uname -m))"
 cpus=$(nproc); mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo); disk=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
 [ "$cpus" -ge "$MIN_CPUS" ] || die "At least $MIN_CPUS CPUs are required (this server has $cpus)"
@@ -82,7 +82,10 @@ else
   install -m 0755 -d /etc/apt/keyrings
   curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
   chmod a+r /etc/apt/keyrings/docker.asc
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
+  # Docker publishes for a new Ubuntu release a little after it ships: until then, its 24.04 (noble) packages
+  codename=$VERSION_CODENAME
+  curl -fsI "https://download.docker.com/linux/ubuntu/dists/$codename/Release" >/dev/null 2>&1 || codename=noble
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $codename stable" \
     > /etc/apt/sources.list.d/docker.list
   apt-get update -qq
   apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
