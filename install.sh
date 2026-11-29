@@ -29,12 +29,16 @@ warn() { printf '%s    ! %s%s\n' "$yellow" "$*" "$reset"; }
 die() { printf '\n%s✗ %s%s\n' "$red" "$*" "$reset" >&2; exit 1; }
 # prompts read the terminal: the script itself arrives on stdin through the pipe
 ask() { local var=$1 prompt=$2 secret=${3:-}; local v
-  if [ -n "$secret" ]; then read -r -s -p "    $prompt" v < /dev/tty; echo > /dev/tty; else read -r -p "    $prompt" v < /dev/tty; fi
+  if [ -n "$secret" ]; then hidden=1; read -r -s -p "    $prompt" v < /dev/tty; hidden=""; echo > /dev/tty; else read -r -p "    $prompt" v < /dev/tty; fi
   printf -v "$var" '%s' "$v"; }
 
 # Cancelling is safe at any point: every question comes before anything changes, the app is never reachable
 # from outside until it has a password, and running the installer again picks up where it stopped.
-restore_tty() { stty echo < /dev/tty 2>/dev/null || true; }   # a cancelled hidden prompt leaves echo off
+# a hidden prompt cancelled half-way leaves echo off: turn it back on, only then (under sudo the script isn't
+# the terminal's foreground job, so changing the terminal at other times would stop it with SIGTTOU), and
+# ignoring SIGTTOU so it can't hang
+hidden=""
+restore_tty() { [ -n "$hidden" ] || return 0; hidden=""; ( trap '' TTOU; stty echo < /dev/tty ) 2>/dev/null || true; }
 cancelled() {
   restore_tty
   printf '\n\n%s    Cancelled.%s Nothing is reachable from outside until the install finishes with a password set.\n' "$yellow" "$reset" >&2
